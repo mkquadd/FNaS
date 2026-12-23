@@ -1,0 +1,1543 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Five Nights at Starcev's: Тайны Старцевска</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #000;
+    display: flex; align-items: center; justify-content: center;
+    font-family: "Courier New", monospace;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  canvas {
+    image-rendering: pixelated;
+    max-width: 100vw;
+    max-height: 100vh;
+    width: auto;
+    height: auto;
+    display: block;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="600"></canvas>
+<script>
+"use strict";
+
+// ============================================================
+// ИНИЦИАЛИЗАЦИЯ
+// ============================================================
+const W = 800, H = 600;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d', { alpha: false });
+ctx.imageSmoothingEnabled = true;
+
+// Сразу показываем "загрузка", чтобы экран не был пустым
+ctx.fillStyle = '#000';
+ctx.fillRect(0, 0, W, H);
+ctx.fillStyle = '#fff';
+ctx.font = 'bold 22px "Courier New", monospace';
+ctx.textAlign = 'center';
+ctx.fillText('ЗАГРУЗКА...', W / 2, H / 2);
+
+const F_SM = 'bold 16px "Courier New", monospace';
+const F_MD = 'bold 22px "Courier New", monospace';
+const F_LG = 'bold 32px "Courier New", monospace';
+const F_XL = 'bold 48px "Courier New", monospace';
+const F_HG = 'bold 76px "Courier New", monospace';
+
+// Глобальный перехват ошибок — если что-то упадёт, будет видно
+window.addEventListener('error', (e) => {
+  console.error('GLOBAL ERROR:', e.message, e.filename, e.lineno);
+  try {
+    ctx.fillStyle = '#300';
+    ctx.fillRect(0, 0, W, 80);
+    ctx.fillStyle = '#fff';
+    ctx.font = F_SM;
+    ctx.textAlign = 'left';
+    ctx.fillText('ERR: ' + e.message, 10, 20);
+    ctx.fillText((e.filename || '').split('/').pop() + ':' + e.lineno, 10, 45);
+  } catch (e2) {}
+});
+
+// ============================================================
+// АУДИО (заворачиваем в try/catch — на случай блокировки API)
+// ============================================================
+let audioCtx = null;
+const SND = {};
+let reeseNode = null, reeseGain = null;
+let chipNode = null, chipGain = null;
+let audioStarted = false;
+
+try {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  audioCtx = new AudioCtx();
+} catch (e) {
+  console.warn("AudioContext недоступен:", e);
+}
+
+function ensureAudio() {
+  if (!audioCtx) return;
+  if (audioCtx.state === 'suspended') {
+    audioCtx.resume().then(() => {
+      if (!audioStarted) { audioStarted = true; startReese(0.25); }
+    });
+  } else if (!audioStarted) {
+    audioStarted = true;
+    startReese(0.25);
+  }
+}
+document.addEventListener('pointerdown', ensureAudio);
+document.addEventListener('keydown', ensureAudio);
+document.addEventListener('touchstart', ensureAudio);
+
+function genBuffer(samples, rate = 22050) {
+  const buf = audioCtx.createBuffer(1, samples.length, rate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < samples.length; i++) {
+    data[i] = Math.max(-1, Math.min(1, samples[i]));
+  }
+  return buf;
+}
+
+function genReese(dur = 5.0, rate = 22050) {
+  const n = Math.floor(dur * rate);
+  const o = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    const s1 = 2 * ((t * 55.0) % 1) - 1;
+    const s2 = 2 * ((t * 55.8) % 1) - 1;
+    const s = Math.tanh((s1 + s2) * 0.7);
+    const lfo = 0.3 + 0.7 * (0.5 + 0.5 * Math.sin(2 * Math.PI * t * 0.5));
+    o[i] = s * lfo * 0.35;
+  }
+  return genBuffer(o, rate);
+}
+
+function genChip(dur = 4.0, rate = 22050) {
+  const n = Math.floor(dur * rate);
+  const o = new Float32Array(n);
+  const notes = [440, 523, 659, 523, 440, 392, 440, 523, 659, 783, 659, 523];
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    const f = notes[Math.floor(t * 4) % notes.length];
+    o[i] = (((t * f) % 1) < 0.5 ? 1 : -1) * 0.12;
+  }
+  return genBuffer(o, rate);
+}
+
+function genScream(rate = 22050) {
+  const dur = 1.5;
+  const n = Math.floor(dur * rate);
+  const o = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    const b = Math.sin(2 * Math.PI * 60 * t) * 0.5;
+    const nz = (Math.random() * 2 - 1) * 0.6;
+    const s = Math.tanh((b + nz) * 2.5);
+    o[i] = s * Math.max(0, 1 - t / dur) * 0.6;
+  }
+  return genBuffer(o, rate);
+}
+
+function genBeep(rate = 22050) {
+  const dur = 0.08;
+  const n = Math.floor(dur * rate);
+  const o = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    o[i] = (((t * 880) % 1) < 0.5 ? 1 : -1) * 0.15;
+  }
+  return genBuffer(o, rate);
+}
+
+function genHammer(rate = 22050) {
+  const dur = 0.35;
+  const n = Math.floor(dur * rate);
+  const o = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    o[i] = Math.sin(2 * Math.PI * 80 * t) * Math.exp(-t * 10) * 0.5;
+  }
+  return genBuffer(o, rate);
+}
+
+function genSqueak(rate = 22050) {
+  const dur = 0.4;
+  const n = Math.floor(dur * rate);
+  const o = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    const f = 300 + 200 * Math.sin(2 * Math.PI * t * 3);
+    o[i] = (((t * f) % 1) < 0.5 ? 1 : -1) * 0.1;
+  }
+  return genBuffer(o, rate);
+}
+
+function playSound(name, volume = 1.0) {
+  if (!SND[name] || !audioCtx) return;
+  try {
+    const src = audioCtx.createBufferSource();
+    src.buffer = SND[name];
+    const g = audioCtx.createGain();
+    g.gain.value = volume;
+    src.connect(g).connect(audioCtx.destination);
+    src.start();
+  } catch (e) {}
+}
+
+function startReese(volume = 0.25) {
+  if (!audioCtx || !SND.reese) return;
+  if (reeseNode) { reeseGain.gain.value = volume; return; }
+  try {
+    reeseNode = audioCtx.createBufferSource();
+    reeseNode.buffer = SND.reese;
+    reeseNode.loop = true;
+    reeseGain = audioCtx.createGain();
+    reeseGain.gain.value = volume;
+    reeseNode.connect(reeseGain).connect(audioCtx.destination);
+    reeseNode.start();
+  } catch (e) {}
+}
+function setReeseVolume(v) { if (reeseGain) reeseGain.gain.value = v; }
+
+function startChip(volume = 1.0) {
+  if (!audioCtx || !SND.chip) return;
+  if (chipNode) { chipGain.gain.value = volume; return; }
+  try {
+    chipNode = audioCtx.createBufferSource();
+    chipNode.buffer = SND.chip;
+    chipNode.loop = true;
+    chipGain = audioCtx.createGain();
+    chipGain.gain.value = volume;
+    chipNode.connect(chipGain).connect(audioCtx.destination);
+    chipNode.start();
+  } catch (e) {}
+}
+function stopChip() {
+  if (chipNode) {
+    try { chipNode.stop(); } catch(e) {}
+    chipNode = null; chipGain = null;
+  }
+}
+
+try {
+  if (audioCtx) {
+    console.log("Синтез звуков...");
+    SND.reese  = genReese();
+    SND.chip   = genChip();
+    SND.scream = genScream();
+    SND.beep   = genBeep();
+    SND.hammer = genHammer();
+    SND.squeak = genSqueak();
+  }
+} catch (e) {
+  console.warn("Синтез звуков не удался:", e);
+}
+
+// ============================================================
+// ХЕЛПЕРЫ CANVAS
+// ============================================================
+function makeOffscreen(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  return c;
+}
+
+function poly(c, pts, color) {
+  c.fillStyle = color;
+  c.beginPath();
+  for (let i = 0; i < pts.length; i++) {
+    if (i === 0) c.moveTo(pts[i][0], pts[i][1]);
+    else c.lineTo(pts[i][0], pts[i][1]);
+  }
+  c.closePath();
+  c.fill();
+}
+
+function circle(c, x, y, r, color) {
+  c.fillStyle = color;
+  c.beginPath();
+  c.arc(x, y, r, 0, Math.PI * 2);
+  c.fill();
+}
+
+// dither — вызывается только на СВЕЖИХ (не tainted) канвасах
+function dither(canvas, intensity = 0.15, seed = 1) {
+  const c = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  const img = c.getImageData(0, 0, w, h);
+  const d = img.data;
+  let s = seed >>> 0;
+  const rand = () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const dv = (x + y) % 2 === 0 ? 1 : -1;
+      const n = rand() * 2 - 1;
+      const delta = Math.floor((dv * 0.35 + n * 0.65) * intensity * 255);
+      d[i]   = Math.max(0, Math.min(255, d[i]   + delta));
+      d[i+1] = Math.max(0, Math.min(255, d[i+1] + delta));
+      d[i+2] = Math.max(0, Math.min(255, d[i+2] + delta));
+    }
+  }
+  c.putImageData(img, 0, 0);
+  return canvas;
+}
+
+function scaleCanvas(src, w, h) {
+  const out = makeOffscreen(w, h);
+  out.getContext('2d').drawImage(src, 0, 0, w, h);
+  return out;
+}
+
+// multiply tint — работает на tainted canvas (только draw-операции)
+function tintCanvas(src, color) {
+  const out = makeOffscreen(src.width, src.height);
+  const c = out.getContext('2d');
+  c.drawImage(src, 0, 0);
+  c.globalCompositeOperation = 'multiply';
+  c.fillStyle = color;
+  c.fillRect(0, 0, out.width, out.height);
+  c.globalCompositeOperation = 'source-over';
+  return out;
+}
+
+// FIX: makeBW — CSS filter (не трогает getImageData), работает на tainted canvas
+function makeBW(src) {
+  const out = makeOffscreen(src.width, src.height);
+  const c = out.getContext('2d');
+  try {
+    // Пытаемся точное совпадение с pygame (Rec.601)
+    c.drawImage(src, 0, 0);
+    const img = c.getImageData(0, 0, out.width, out.height);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const g = Math.round(0.299 * d[i] + 0.587 * d[i+1] + 0.114 * d[i+2]);
+      d[i] = d[i+1] = d[i+2] = g;
+    }
+    c.putImageData(img, 0, 0);
+    return out;
+  } catch (e) {
+    // Tainted canvas — используем CSS-фильтр (Rec.709, визуально почти то же)
+    c.clearRect(0, 0, out.width, out.height);
+    c.filter = 'grayscale(1)';
+    c.drawImage(src, 0, 0);
+    c.filter = 'none';
+    return out;
+  }
+}
+
+// FIX: chromatic — через blend-режимы, без getImageData
+function chromatic(src, offset) {
+  const w = src.width, h = src.height;
+  const out = makeOffscreen(w, h);
+  const c = out.getContext('2d');
+
+  // Извлекаем чистый красный/зелёный/синий канал через multiply
+  function coloredLayer(color) {
+    const tmp = makeOffscreen(w, h);
+    const tc = tmp.getContext('2d');
+    tc.drawImage(src, 0, 0);
+    tc.globalCompositeOperation = 'multiply';
+    tc.fillStyle = color;
+    tc.fillRect(0, 0, w, h);
+    tc.globalCompositeOperation = 'source-over';
+    return tmp;
+  }
+
+  const red   = coloredLayer('rgb(255,0,0)');
+  const green = coloredLayer('rgb(0,255,0)');
+  const blue  = coloredLayer('rgb(0,0,255)');
+
+  // Аддитивное наложение с разными сдвигами → хроматическая аберрация
+  c.globalCompositeOperation = 'lighter';
+  c.drawImage(red,   offset, 0);
+  c.drawImage(green, 0, 0);
+  c.drawImage(blue, -offset, 0);
+
+  // Маска по альфе оригинала (чтобы не «светились» прозрачные края)
+  c.globalCompositeOperation = 'destination-in';
+  c.drawImage(src, 0, 0);
+  c.globalCompositeOperation = 'source-over';
+
+  return out;
+}
+
+function makeScanlines(w, h, alpha) {
+  const s = makeOffscreen(w, h);
+  const c = s.getContext('2d');
+  c.fillStyle = `rgba(0,0,0,${alpha / 255})`;
+  for (let y = 0; y < h; y += 2) c.fillRect(0, y, w, 1);
+  return s;
+}
+
+// ============================================================
+// ПРОЦЕДУРНЫЕ ТЕКСТУРЫ (fallback)
+// ============================================================
+function makeGribobas() {
+  const w = 120, h = 160;
+  const s = makeOffscreen(w, h);
+  const c = s.getContext('2d');
+  const cap = [[8,55],[15,30],[28,12],[50,5],[75,8],[98,15],[112,35],[115,60],[105,80],[85,88],[55,90],[30,85],[12,72]];
+  poly(c, cap, 'rgb(140,15,15)');
+  poly(c, [[8,55],[15,30],[28,12],[40,8],[35,45],[25,65],[15,70]], 'rgb(90,10,10)');
+  const spots = [[35,35,10],[65,25,12],[90,40,9],[50,60,8],[80,65,7],[100,55,6],[25,50,7]];
+  for (const [cx, cy, r] of spots) {
+    poly(c, [[cx-r,cy],[cx,cy-r],[cx+r,cy],[cx,cy+r]], 'rgb(220,200,130)');
+    poly(c, [[cx-r,cy],[cx,cy+r],[cx+r/2,cy+r]], 'rgb(160,140,90)');
+  }
+  poly(c, [[40,85],[32,125],[38,155],[60,158],[78,155],[82,125],[74,88]], 'rgb(170,150,110)');
+  for (let mx = 36; mx < 78; mx += 6) {
+    const my = 100 + Math.floor(Math.random() * 31);
+    poly(c, [[mx,my],[mx+2,my],[mx+1,my+15]], 'rgb(60,140,60)');
+  }
+  poly(c, [[40,92],[52,86],[60,96],[56,108],[44,106]], 'rgb(0,0,0)');
+  poly(c, [[72,90],[84,86],[88,98],[82,110],[70,108]], 'rgb(0,0,0)');
+  circle(c, 50, 96, 2, 'rgb(0,255,0)');
+  circle(c, 79, 97, 2, 'rgb(0,255,0)');
+  circle(c, 50, 96, 1, 'rgb(200,255,200)');
+  circle(c, 79, 97, 1, 'rgb(200,255,200)');
+  poly(c, [[46,120],[60,115],[75,118],[83,125],[78,138],[55,140],[44,132]], 'rgb(0,0,0)');
+  for (let tx = 48; tx < 80; tx += 5) {
+    poly(c, [[tx,120],[tx+2,115],[tx+4,120]], 'rgb(200,200,150)');
+  }
+  for (let tx = 50; tx < 78; tx += 5) {
+    poly(c, [[tx,138],[tx+2,133],[tx+4,138]], 'rgb(200,200,150)');
+  }
+  dither(s, 0.18, 42);
+  return scaleCanvas(s, w * 5, h * 5);
+}
+
+function makeStarcevFallback() {
+  const w = 120, h = 160;
+  const s = makeOffscreen(w, h);
+  const c = s.getContext('2d');
+  const head = [[15,60],[20,25],[35,10],[50,5],[75,8],[95,15],[105,35],[110,65],[105,95],[95,120],[75,140],[55,148],[35,140],[20,115],[12,90]];
+  poly(c, head, 'rgb(220,200,170)');
+  poly(c, [[95,25],[105,35],[110,65],[105,95],[95,120],[80,70]], 'rgb(170,150,120)');
+  poly(c, [[35,60],[50,55],[58,68],[52,82],[38,80]], 'rgb(0,0,0)');
+  poly(c, [[72,58],[88,55],[92,68],[86,82],[70,80]], 'rgb(0,0,0)');
+  circle(c, 46, 68, 3, 'rgb(255,255,255)');
+  circle(c, 80, 68, 3, 'rgb(255,255,255)');
+  circle(c, 46, 68, 1, 'rgb(0,0,0)');
+  circle(c, 80, 68, 1, 'rgb(0,0,0)');
+  poly(c, [[60,80],[65,95],[55,95]], 'rgb(130,110,90)');
+  poly(c, [[48,110],[62,105],[78,108],[82,120],[60,125],[45,118]], 'rgb(60,30,30)');
+  for (let tx = 50; tx < 80; tx += 6) {
+    poly(c, [[tx,108],[tx+2,104],[tx+4,108]], 'rgb(220,220,180)');
+  }
+  c.strokeStyle = 'rgb(150,130,110)';
+  c.lineWidth = 1;
+  for (const wy of [45, 52]) {
+    c.beginPath(); c.moveTo(30, wy); c.lineTo(100, wy); c.stroke();
+  }
+  for (let i = 0; i < 60; i++) {
+    c.fillStyle = 'rgb(80,80,80)';
+    c.fillRect(30 + Math.floor(Math.random() * 61), 120 + Math.floor(Math.random() * 26), 1, 1);
+  }
+  dither(s, 0.12, 7);
+  return scaleCanvas(s, w * 4, h * 4);
+}
+
+// ============================================================
+// АССЕТЫ
+// ============================================================
+let STAR_BASE = null, STAR_BW = null, STAR_RED = null;
+let STAR_GREEN = null, STAR_YELLOW = null, STAR_BLUE = null;
+let GRIBOBAS = null, SCANLINES = null, GAMEOVER_FACES = {};
+
+function tryLoadImage(url) {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) resolve(img);
+      else resolve(null);
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+async function loadAssets() {
+  console.log("Загрузка текстур...");
+
+  let starImg = null;
+  try { starImg = await tryLoadImage('starcev_face.png'); } catch (e) { starImg = null; }
+  if (starImg) {
+    console.log("  starcev_face.png загружен");
+    STAR_BASE = scaleCanvas(starImg, 300, 400);
+  } else {
+    console.log("  starcev_face.png не найден → процедурный fallback");
+    STAR_BASE = makeStarcevFallback();
+  }
+
+  let gribobasImg = null;
+  try { gribobasImg = await tryLoadImage('gribobas.png'); } catch (e) { gribobasImg = null; }
+  if (gribobasImg) {
+    console.log("  gribobas.png загружен");
+    GRIBOBAS = scaleCanvas(gribobasImg, 300, 400);
+  } else {
+    console.log("  gribobas.png не найден → процедурный fallback");
+    GRIBOBAS = makeGribobas();
+  }
+
+  console.log("Генерация производных текстур...");
+  STAR_BW     = makeBW(STAR_BASE);
+  STAR_RED    = tintCanvas(STAR_BASE, 'rgb(255,30,30)');
+  STAR_GREEN  = tintCanvas(STAR_BASE, 'rgb(100,255,100)');
+  STAR_YELLOW = tintCanvas(STAR_BASE, 'rgb(255,200,50)');
+  STAR_BLUE   = tintCanvas(STAR_BASE, 'rgb(80,150,255)');
+  SCANLINES   = makeScanlines(W, H, 25);
+
+  console.log("Предрасчёт хроматики...");
+  GAMEOVER_FACES = {};
+  const halfW = Math.floor((W + 100) / 2);
+  const halfH = Math.floor((H + 100) / 2);
+  const facesList = [
+    ['left', STAR_RED],
+    ['box', STAR_YELLOW],
+    ['dark', STAR_BW],
+    ['gribobas', GRIBOBAS],
+    ['energy', GRIBOBAS],
+  ];
+  for (const [name, face] of facesList) {
+    const half = scaleCanvas(face, halfW, halfH);
+    GAMEOVER_FACES[name] = chromatic(half, 4);
+  }
+  console.log("Ассеты готовы.");
+}
+
+// ============================================================
+// ТЕКСТ
+// ============================================================
+function text(c, str, x, y, font, color = '#fff', center = false, shadow = true) {
+  c.font = font;
+  c.textAlign = center ? 'center' : 'left';
+  c.textBaseline = center ? 'middle' : 'top';
+  if (shadow) {
+    c.fillStyle = '#000';
+    c.fillText(str, x + 2, y + 2);
+  }
+  c.fillStyle = color;
+  c.fillText(str, x, y);
+}
+
+// ============================================================
+// КНОПКИ
+// ============================================================
+function Rect(x, y, w, h) {
+  return { x, y, w, h, collide(px, py) { return px >= x && px < x + w && py >= y && py < y + h; } };
+}
+
+const MAIN_BUTTONS = [
+  { id: 'A',  key: 'KeyA',  rect: Rect(10,  545, 150, 50), label: 'A\nШВАБРА', oneshot: true },
+  { id: 'W',  key: 'KeyW',  rect: Rect(170, 545, 150, 50), label: 'W\nКОРОБ',  oneshot: true },
+  { id: 'S',  key: 'KeyS',  rect: Rect(330, 545, 150, 50), label: 'S\nСВЕТ',   oneshot: true },
+  { id: 'F',  key: 'KeyF',  rect: Rect(490, 545, 150, 50), label: 'F\nКУПОР',  oneshot: true },
+  { id: 'TV', key: 'Space', rect: Rect(650, 545, 140, 50), label: 'TV',        oneshot: true },
+];
+
+const FARM_BUTTONS = [
+  { id: 'L',    key: 'KeyA',  rect: Rect(10,  545, 75, 50),  label: '◄',     oneshot: false },
+  { id: 'U',    key: 'KeyW',  rect: Rect(90,  545, 75, 50),  label: '▲',     oneshot: false },
+  { id: 'D',    key: 'KeyS',  rect: Rect(170, 545, 75, 50),  label: '▼',     oneshot: false },
+  { id: 'R',    key: 'KeyD',  rect: Rect(250, 545, 75, 50),  label: '►',     oneshot: false },
+  { id: 'E',    key: 'KeyE',  rect: Rect(330, 545, 75, 50),  label: 'E',     oneshot: false },
+  { id: 'EXIT', key: 'Space', rect: Rect(620, 545, 170, 50), label: 'ВЫЙТИ', oneshot: true },
+];
+
+const MENU_RECTS = [
+  Rect(40, 330, 600, 50),
+  Rect(40, 390, 600, 50),
+  Rect(40, 450, 600, 50),
+];
+
+function drawButton(c, rect, label, active) {
+  c.save();
+  c.fillStyle = active ? 'rgba(100,150,100,0.67)' : 'rgba(50,60,50,0.43)';
+  c.beginPath();
+  if (c.roundRect) c.roundRect(rect.x, rect.y, rect.w, rect.h, 8);
+  else c.rect(rect.x, rect.y, rect.w, rect.h);
+  c.fill();
+  c.strokeStyle = 'rgba(200,200,200,0.78)';
+  c.lineWidth = 2;
+  c.beginPath();
+  if (c.roundRect) c.roundRect(rect.x, rect.y, rect.w, rect.h, 8);
+  else c.rect(rect.x, rect.y, rect.w, rect.h);
+  c.stroke();
+  c.restore();
+  const parts = label.split('\n');
+  const cx = rect.x + Math.floor(rect.w / 2);
+  const cy = rect.y + Math.floor(rect.h / 2);
+  if (parts.length === 1) {
+    text(c, parts[0], cx, cy, F_SM, '#fff', true);
+  } else {
+    text(c, parts[0], cx, cy - 9, F_SM, '#fff', true);
+    text(c, parts[1], cx, cy + 9, F_SM, 'rgb(200,220,200)', true);
+  }
+}
+
+function drawButtons(c, game) {
+  const buttons = (game && game.farmOpen) ? FARM_BUTTONS : MAIN_BUTTONS;
+  for (const btn of buttons) {
+    const active = pointer.down && btn.rect.collide(pointer.x, pointer.y);
+    drawButton(c, btn.rect, btn.label, active);
+  }
+}
+
+// ============================================================
+// STARCEV-FARM
+// ============================================================
+const FARM_LOCS = ["ПЛОЩАДЬ СТАРЦЕВА", "ПЕЛЬМЕННЫЙ ЦЕХ", "ОВОЩЕБАЗА", "ПОДВАЛ ДК"];
+
+class Farm {
+  constructor(game) {
+    this.game = game;
+    this.player = [400, 300];
+    this.spores = [];
+    this.items = [];
+    this.collected = 0;
+    this.glitch = 0.0;
+    this.glitchColor = '#fff';
+    this.glitchMsg = '';
+    this.glitchFace = null;
+
+    for (let i = 0; i < 4; i++) {
+      this.spores.push({
+        loc: i,
+        x: 100 + (i % 2) * 400 + Math.random() * 200,
+        y: 100 + Math.floor(i / 2) * 250 + Math.random() * 150,
+        hp: 60.0
+      });
+    }
+    for (let i = 0; i < 4; i++) {
+      this.items.push({
+        loc: i,
+        x: 150 + (i % 2) * 380 + Math.random() * 180,
+        y: 100 + Math.floor(i / 2) * 250 + Math.random() * 150,
+      });
+    }
+  }
+
+  update(dt, keys, game) {
+    let vx = 0, vy = 0;
+    if (keys.KeyA || keys.ArrowLeft)  vx -= 1;
+    if (keys.KeyD || keys.ArrowRight) vx += 1;
+    if (keys.KeyW || keys.ArrowUp)    vy -= 1;
+    if (keys.KeyS || keys.ArrowDown)  vy += 1;
+    this.player[0] += vx * 260 * dt;
+    this.player[1] += vy * 260 * dt;
+    this.player[0] = Math.max(30, Math.min(770, this.player[0]));
+    this.player[1] = Math.max(30, Math.min(520, this.player[1]));
+
+    if (keys.KeyE) {
+      for (const sp of this.spores) {
+        if (sp.hp <= 0) continue;
+        if (Math.abs(this.player[0] - sp.x) < 60 && Math.abs(this.player[1] - sp.y) < 60) {
+          sp.hp = Math.max(0, sp.hp - 100 * dt);
+          game.mold[sp.loc] = Math.max(0, game.mold[sp.loc] - 3 * dt);
+          if (game.mold[sp.loc] <= 1) game.mold[sp.loc] = 0;
+        }
+      }
+    }
+
+    for (let i = this.items.length - 1; i >= 0; i--) {
+      const it = this.items[i];
+      if (Math.abs(this.player[0] - it.x) < 30 && Math.abs(this.player[1] - it.y) < 30) {
+        this.items.splice(i, 1);
+        this.collected += 1;
+        playSound('beep');
+        break;
+      }
+    }
+
+    this.glitch = Math.max(0, this.glitch - dt * 2);
+    if (game.leftThreat !== null) {
+      this.glitch = 1.0;
+      this.glitchColor = 'rgb(255,40,40)';
+      this.glitchMsg = "Я У ЛЕВОЙ ДВЕРИ! ХВАТАЙ ШВАБРУ [A]!";
+      this.glitchFace = STAR_RED;
+    }
+    if (game.boxThreat !== null) {
+      this.glitch = 1.0;
+      this.glitchColor = 'rgb(255,200,50)';
+      this.glitchMsg = "Я ИЗ КОРОБКИ ЛЕЗУ! ЗАХЛОПНИ [W]!";
+      this.glitchFace = STAR_YELLOW;
+    }
+    if (game.gribobasThreat !== null) {
+      this.glitch = 1.0;
+      this.glitchColor = 'rgb(100,255,100)';
+      this.glitchMsg = "ПЛЕСЕНЬ В ОКНЕ! ЖМИ [F]!";
+      this.glitchFace = STAR_GREEN;
+    }
+  }
+
+  draw(c) {
+    c.fillStyle = 'rgb(20,30,20)';
+    c.fillRect(0, 0, W, H);
+    const rects = [[0,0,400,300],[400,0,400,300],[0,300,400,300],[400,300,400,300]];
+    for (let i = 0; i < 4; i++) {
+      const r = rects[i];
+      c.fillStyle = `rgb(30,${40 + i * 5},30)`;
+      c.fillRect(r[0], r[1], r[2], r[3]);
+      c.strokeStyle = 'rgb(80,120,80)';
+      c.lineWidth = 2;
+      c.strokeRect(r[0], r[1], r[2], r[3]);
+      text(c, FARM_LOCS[i], r[0] + 10, r[1] + 8, F_SM, 'rgb(120,160,120)');
+    }
+    c.strokeStyle = 'rgb(25,35,25)';
+    c.lineWidth = 1;
+    for (let x = 0; x < W; x += 40) { c.beginPath(); c.moveTo(x, 0); c.lineTo(x, H); c.stroke(); }
+    for (let y = 0; y < H; y += 40) { c.beginPath(); c.moveTo(0, y); c.lineTo(W, y); c.stroke(); }
+
+    for (const sp of this.spores) {
+      if (sp.hp <= 0) continue;
+      const x = sp.x, y = sp.y;
+      const r = Math.floor(15 + sp.hp / 3);
+      for (let k = 0; k < 4; k++) {
+        circle(c, x + (Math.random() * 7 - 3), y + (Math.random() * 7 - 3), Math.floor(r / 2), 'rgb(60,200,60)');
+      }
+      circle(c, x, y, Math.floor(r / 3), 'rgb(100,255,100)');
+      text(c, String(Math.floor(sp.hp)), x - 10, y - r - 15, F_SM, 'rgb(200,255,200)');
+    }
+
+    for (const it of this.items) {
+      const x = it.x, y = it.y;
+      c.fillStyle = 'rgb(200,200,80)';
+      c.fillRect(x - 10, y - 10, 20, 20);
+      c.strokeStyle = 'rgb(100,100,40)';
+      c.lineWidth = 2;
+      c.strokeRect(x - 10, y - 10, 20, 20);
+      text(c, "?", x - 5, y - 8, F_SM, 'rgb(50,50,20)');
+    }
+
+    const px = Math.floor(this.player[0]), py = Math.floor(this.player[1]);
+    c.fillStyle = 'rgb(230,200,100)';
+    c.fillRect(px - 8, py - 8, 16, 16);
+    c.fillStyle = 'rgb(80,50,20)';
+    c.fillRect(px - 8, py - 12, 16, 6);
+    c.fillStyle = '#000';
+    c.fillRect(px - 6, py - 8, 4, 4);
+    c.fillRect(px + 2, py - 8, 4, 4);
+
+    text(c, `СОБРАНО: ${this.collected}/4`, 20, 500, F_MD, 'rgb(200,255,200)');
+
+    if (this.glitch > 0) {
+      if (Math.random() < 0.3) {
+        try {
+          const img = c.getImageData(0, 0, W, H);
+          const d = img.data;
+          for (let i = 0; i < d.length; i += 4) {
+            d[i] = 255 - d[i]; d[i+1] = 255 - d[i+1]; d[i+2] = 255 - d[i+2];
+          }
+          c.putImageData(img, 0, 0);
+        } catch (e) {
+          // tainted canvas — пропускаем инверсию
+        }
+      }
+      if (this.glitchFace) {
+        c.globalAlpha = 180 / 255;
+        c.drawImage(this.glitchFace, W - 220, 20, 200, 260);
+        c.globalAlpha = 1;
+      }
+      text(c, this.glitchMsg, W / 2, 30, F_LG, this.glitchColor, true);
+      if (Math.random() < 0.5) {
+        c.drawImage(SCANLINES, Math.floor(Math.random() * 11 - 5), 0);
+      }
+    }
+  }
+}
+
+// ============================================================
+// ОСНОВНАЯ ИГРА
+// ============================================================
+class Game {
+  constructor() { this.reset(); }
+
+  reset() {
+    this.energy = 100.0;
+    this.lightOn = true;
+    this.darkTime = 0.0;
+    this.time = 0.0;
+    this.leftThreat = null;
+    this.leftProgress = 0.0;
+    this.boxThreat = null;
+    this.boxProgress = 0.0;
+    this.darkThreat = null;
+    this.mold = [0, 0, 0, 0];
+    this.moldTimer = 3.0;
+    this.gribobasThreat = null;
+    this.gribobasProgress = 0.0;
+    this.fCooldown = 0.0;
+    this.mopDurability = 100.0;
+    this.mopClosed = false;
+    this.boxClosed = false;
+    this.blueTimer = 0.0;
+    this.moldSuppress = 0.0;
+    this.nextLeft = 8 + Math.random() * 6;
+    this.nextBox = 8 + Math.random() * 6;
+    this.farm = null;
+    this.farmOpen = false;
+    this.briefingTime = 0.0;
+    this.briefingText =
+      "СТАРЦЕВСК, 1996 г.\n" +
+      "ЗАБРОШЕННЫЙ ДК ПРИ ПЕЛЬМЕННОМ КОМБИНАТЕ.\n\n" +
+      "В ГОРОДЕ БУШУЕТ ГРИБОБАС — ТРЁХМЕТРОВЫЙ МУТАНТ-МУХОМОР.\n" +
+      "ДУХ АЛЕКСЕЯ СТАРЦЕВА («ГРОЗА ГРИБОВ») ПРЕСЛЕДУЕТ СТОРОЖА,\n" +
+      "НО В ГЛУБИНЕ ДУШИ ХОЧЕТ ПОМОЧЬ.\n\n" +
+      "УПРАВЛЕНИЕ НА ЭКРАНЕ:\n" +
+      "  A — швабра в левую дверь\n" +
+      "  W — захлопнуть коробку\n" +
+      "  S — свет в сторожке\n" +
+      "  F — купорос в окно\n" +
+      "  TV — телик «РУБИН» / StarcevFarm\n\n" +
+      "ВЫЖИВИ ДО 06:00.";
+  }
+
+  update(dt, keys) {
+    this.briefingTime += dt;
+    this.time += dt;
+
+    if (this.lightOn) this.energy -= 0.1 * dt;
+    this.energy -= 0.15 * dt;
+    if (this.energy < 0) this.energy = 0;
+
+    if (!this.lightOn) {
+      this.darkTime += dt;
+      if (this.darkTime > 5.0 && this.darkThreat === null) this.darkThreat = 3.0;
+      if (this.darkThreat !== null) {
+        this.darkThreat -= dt;
+        if (this.darkThreat <= 0) return "dark";
+      }
+    } else {
+      this.darkTime = 0.0;
+      this.darkThreat = null;
+    }
+
+    if (this.mopClosed) {
+      this.mopDurability -= 12 * dt;
+      if (this.mopDurability <= 0) { this.mopClosed = false; this.mopDurability = 0; }
+    } else {
+      this.mopDurability = Math.min(100, this.mopDurability + 8 * dt);
+    }
+
+    this.nextLeft -= dt;
+    if (this.nextLeft <= 0 && this.leftThreat === null) {
+      this.leftThreat = 4.0;
+      this.nextLeft = 12 + Math.random() * 8;
+      playSound('hammer');
+    }
+    if (this.leftThreat !== null) {
+      this.leftThreat -= dt;
+      this.leftProgress = 1.0 - this.leftThreat / 4.0;
+      if (this.mopClosed) this.leftThreat = null;
+      else if (this.leftThreat <= 0) return "left";
+    }
+
+    this.nextBox -= dt;
+    if (this.nextBox <= 0 && this.boxThreat === null) {
+      this.boxThreat = 4.0;
+      this.nextBox = 12 + Math.random() * 8;
+      playSound('squeak');
+    }
+    if (this.boxThreat !== null) {
+      this.boxThreat -= dt;
+      this.boxProgress = 1.0 - this.boxThreat / 4.0;
+      if (this.boxClosed) this.boxThreat = null;
+      else if (this.boxThreat <= 0) return "box";
+    }
+
+    if (this.moldSuppress > 0) {
+      this.moldSuppress -= dt;
+    } else {
+      this.moldTimer -= dt;
+      if (this.moldTimer <= 0) {
+        const idx = Math.floor(Math.random() * 4);
+        this.mold[idx] = Math.min(100, this.mold[idx] + 10);
+        this.moldTimer = 3.0;
+      }
+    }
+
+    if (Math.max(...this.mold) >= 100 && this.gribobasThreat === null) {
+      this.gribobasThreat = 4.0;
+      setReeseVolume(0.9);
+    }
+    if (this.gribobasThreat !== null) {
+      this.gribobasThreat -= dt;
+      this.gribobasProgress = 1.0 - this.gribobasThreat / 4.0;
+      if (this.gribobasThreat <= 0) return "gribobas";
+    }
+
+    if (this.fCooldown > 0) this.fCooldown -= dt;
+
+    if (this.energy <= 0 && this.leftThreat === null) {
+      this.darkTime += dt;
+      if (this.darkTime > 4 && this.gribobasThreat === null) return "gribobas";
+    }
+
+    if (this.time >= 180.0) return "win";
+
+    if (this.farmOpen && this.farm) {
+      this.farm.update(dt, keys, this);
+      if (this.farm.collected >= 4) {
+        this.blueTimer = 1.5;
+        this.mold = [0, 0, 0, 0];
+        this.gribobasThreat = null;
+        this.moldSuppress = 25.0;
+        this.farmOpen = false;
+        this.farm = null;
+        stopChip();
+        playSound('beep');
+      }
+    }
+    if (this.blueTimer > 0) this.blueTimer -= dt;
+
+    return null;
+  }
+
+  handleKey(code) {
+    if (code === 'KeyA') {
+      if (this.leftThreat !== null && this.mopDurability > 0) this.mopClosed = true;
+    } else if (code === 'KeyW') {
+      if (this.boxThreat !== null) this.boxClosed = true;
+    } else if (code === 'KeyS') {
+      this.lightOn = !this.lightOn;
+      if (this.lightOn) { this.darkThreat = null; this.darkTime = 0.0; }
+    } else if (code === 'KeyF') {
+      if (this.fCooldown <= 0 && this.gribobasThreat !== null) {
+        this.mold = [0, 0, 0, 0];
+        this.gribobasThreat = null;
+        this.fCooldown = 12.0;
+        playSound('beep');
+      }
+    } else if (code === 'Space') {
+      if (!this.farmOpen) {
+        this.farmOpen = true;
+        this.farm = new Farm(this);
+        startChip();
+      } else {
+        this.farmOpen = false;
+        this.farm = null;
+        stopChip();
+      }
+    }
+  }
+}
+
+// ============================================================
+// ОТРИСОВКА
+// ============================================================
+function drawGame(c, game) {
+  const mx = pointer.x;
+  const pan = (mx - Math.floor(W / 2)) * 0.15;
+
+  c.fillStyle = 'rgb(15,10,18)';
+  c.fillRect(0, 0, W, H);
+  for (let y = 0; y < H; y += 4) {
+    const cc = 22 + (y % 24);
+    c.fillStyle = `rgb(${cc},${cc - 5},${cc - 10})`;
+    c.fillRect(0, y, W, 4);
+  }
+
+  // ЛЕВАЯ ДВЕРЬ
+  const doorX = 60 - pan * 0.3;
+  c.fillStyle = 'rgb(55,35,22)';
+  c.fillRect(doorX - 20, 170, 230, 430);
+  c.fillStyle = 'rgb(12,8,4)';
+  c.fillRect(doorX, 190, 190, 400);
+  c.fillStyle = 'rgb(35,25,15)';
+  for (let i = 0; i < 6; i++) c.fillRect(doorX + i * 30 - 1, 190, 3, 400);
+
+  if (game.leftThreat !== null) {
+    const alpha = Math.min(1, game.leftProgress * 1.3);
+    c.globalAlpha = alpha;
+    c.drawImage(STAR_RED, doorX + 15, 290, 170, 220);
+    c.globalAlpha = 1;
+    if (game.leftThreat < 1.5 && Math.random() < 0.4) {
+      c.drawImage(SCANLINES, Math.floor(Math.random() * 9 - 4), 0);
+    }
+    text(c, "СТУК КУВАЛДЫ...", doorX + 20, 240, F_MD, 'rgb(255,80,80)');
+  }
+
+  if (game.mopClosed) {
+    c.strokeStyle = 'rgb(140,90,40)';
+    c.lineWidth = 16;
+    c.beginPath(); c.moveTo(doorX - 10, 520); c.lineTo(doorX + 200, 320); c.stroke();
+    c.strokeStyle = 'rgb(90,55,25)';
+    c.lineWidth = 6;
+    c.beginPath(); c.moveTo(doorX - 10, 520); c.lineTo(doorX + 200, 320); c.stroke();
+    const col = game.mopDurability > 30 ? 'rgb(200,200,100)' : 'rgb(255,100,100)';
+    text(c, `ШВАБРА ${Math.floor(game.mopDurability)}%`, doorX + 20, 505, F_SM, col);
+  }
+
+  // ЦЕНТРАЛЬНОЕ ОКНО
+  const winX = 290 - pan * 0.1;
+  c.fillStyle = 'rgb(70,50,30)';
+  c.fillRect(winX, 140, 230, 300);
+  c.fillStyle = 'rgb(8,12,18)';
+  c.fillRect(winX + 10, 150, 210, 280);
+  c.fillStyle = 'rgb(70,50,30)';
+  c.fillRect(winX + 115 - 4, 150, 8, 280);
+  c.fillRect(winX + 10, 290 - 4, 210, 8);
+
+  const moldLevel = Math.max(...game.mold);
+  const moldCount = Math.floor(moldLevel / 4);
+  for (let i = 0; i < moldCount; i++) {
+    const mxp = winX + 20 + (i * 27) % 190;
+    const myp = 420 - (i * 18) % 80;
+    const gc = `rgb(${30 + i * 2},${80 + i * 3},30)`;
+    poly(c, [[mxp, myp], [mxp + 18, myp - 12], [mxp + 30, myp + 5], [mxp + 12, myp + 18]], gc);
+  }
+
+  if (game.gribobasThreat !== null) {
+    const alpha = Math.min(1, game.gribobasProgress * 1.3);
+    c.globalAlpha = alpha;
+    c.drawImage(GRIBOBAS, winX, 150, 230, 280);
+    c.globalAlpha = 1;
+    if (Math.random() < 0.4) c.drawImage(SCANLINES, Math.floor(Math.random() * 11 - 5), 0);
+  }
+  if (moldLevel > 60) {
+    c.globalAlpha = 170 / 255;
+    c.drawImage(STAR_GREEN, winX + 140, 230, 90, 130);
+    c.globalAlpha = 1;
+  }
+
+  const fc = game.fCooldown <= 0 ? 'rgb(200,200,100)' : 'rgb(110,110,110)';
+  text(c, "[F] КУПОРОС", winX + 55, 455, F_SM, fc);
+  if (game.fCooldown > 0) {
+    text(c, `ПЕРЕЗАРЯД ${Math.floor(game.fCooldown)}с`, winX + 55, 480, F_SM, 'rgb(180,100,100)');
+  }
+
+  // КОРОБКА
+  const boxX = 560 - pan * 0.3;
+  c.fillStyle = 'rgb(105,72,40)';
+  c.fillRect(boxX, 380, 220, 220);
+  c.strokeStyle = 'rgb(72,45,25)';
+  c.lineWidth = 6;
+  c.strokeRect(boxX, 380, 220, 220);
+  text(c, "ПЕЛЬМЕНИ", boxX + 55, 480, F_SM, 'rgb(210,160,90)');
+  text(c, "СТАРЦЕВСКИЕ", boxX + 35, 500, F_SM, 'rgb(210,160,90)');
+
+  if (game.boxClosed) {
+    c.fillStyle = 'rgb(130,90,55)';
+    c.fillRect(boxX - 5, 365, 230, 30);
+    c.strokeStyle = 'rgb(90,55,25)';
+    c.lineWidth = 3;
+    c.strokeRect(boxX - 5, 365, 230, 30);
+    text(c, "ЗАКРЫТО", boxX + 65, 372, F_SM, 'rgb(220,220,160)');
+  } else {
+    c.fillStyle = 'rgb(95,62,35)';
+    c.fillRect(boxX, 380, 220, 18);
+  }
+
+  if (game.boxThreat !== null) {
+    const prog = game.boxProgress;
+    const headY = 380 - prog * 180;
+    const headH = Math.floor(90 + prog * 130);
+    c.globalAlpha = 210 / 255;
+    c.drawImage(STAR_YELLOW, boxX + 10, Math.floor(headY - headH + 60), 200, headH);
+    c.globalAlpha = 1;
+    if (game.boxThreat < 1.5 && Math.random() < 0.4) {
+      c.drawImage(SCANLINES, Math.floor(Math.random() * 9 - 4), 0);
+    }
+    text(c, "СКРИП КАРТОНА...", boxX + 30, 340, F_SM, 'rgb(255,200,100)');
+  }
+
+  // HUD
+  c.fillStyle = 'rgb(50,50,50)';
+  c.fillRect(20, 20, 220, 20);
+  const ec = game.energy < 30 ? 'rgb(220,50,50)' : 'rgb(60,200,60)';
+  c.fillStyle = ec;
+  c.fillRect(20, 20, Math.floor(220 * game.energy / 100), 20);
+  text(c, `ЭНЕРГИЯ ${Math.floor(game.energy)}%`, 20, 45, F_SM);
+  if (game.energy < 30) {
+    text(c, "КТО ЗА СВЕТ В СТАРЦЕВСКЕ ПЛАТИТЬ БУДЕТ?!", 20, 170, F_MD, 'rgb(255,80,80)');
+  }
+
+  const hours = Math.floor(game.time / 30);
+  const minutes = Math.floor((game.time % 30) * 2);
+  const tc = game.time < 150 ? 'rgb(200,200,50)' : 'rgb(255,100,100)';
+  text(c, `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`, W - 130, 20, F_LG, tc);
+
+  text(c, "ПЛЕСЕНЬ:", 20, 70, F_SM);
+  for (let i = 0; i < 4; i++) {
+    const m = game.mold[i];
+    c.fillStyle = 'rgb(50,50,50)';
+    c.fillRect(20 + i * 55, 92, 50, 15);
+    c.fillStyle = m < 100 ? 'rgb(110,210,60)' : 'rgb(255,50,50)';
+    c.fillRect(20 + i * 55, 92, Math.floor(50 * m / 100), 15);
+  }
+  if (game.moldSuppress > 0) {
+    text(c, `ГРОЗА ГРИБОВ: ${Math.floor(game.moldSuppress)}с`, 20, 112, F_SM, 'rgb(100,200,255)');
+  }
+
+  if (game.lightOn) {
+    text(c, "СВЕТ: ВКЛ [S]", 20, 145, F_SM, 'rgb(200,200,100)');
+  } else {
+    const col = game.darkTime > 3 ? 'rgb(255,100,100)' : 'rgb(150,150,150)';
+    text(c, `СВЕТ: ВЫКЛ [S] (${Math.floor(game.darkTime)}с)`, 20, 145, F_SM, col);
+  }
+
+  if (game.darkThreat !== null) {
+    const prog = (3.0 - game.darkThreat) / 3.0;
+    const alpha = Math.min(1, prog * 1.2);
+    c.globalAlpha = alpha;
+    c.drawImage(STAR_BW, Math.floor(W / 2 - 210), Math.floor(H / 2 - 260), 420, 520);
+    c.globalAlpha = 1;
+    text(c, "ТЕМНО КАК В ПОГРЕБЕ, ВКЛЮЧИ СВЕТ!", W / 2, 60, F_LG, '#fff', true);
+  }
+
+  if (game.blueTimer > 0) {
+    c.globalAlpha = 160 / 255;
+    c.fillStyle = 'rgb(80,150,255)';
+    c.fillRect(0, 0, W, H);
+    c.globalAlpha = 1;
+    c.drawImage(STAR_BLUE, Math.floor(W / 2 - 160), Math.floor(H / 2 - 220), 320, 420);
+    text(c, "Я ВЕРНУЛСЯ ЗА УРОЖАЕМ", W / 2, H - 90, F_LG, '#fff', true);
+  }
+
+  if (game.farmOpen && game.farm) {
+    game.farm.draw(c);
+    c.fillStyle = 'rgb(30,20,10)';
+    c.fillRect(0, 0, W, 12);
+    c.fillRect(0, H - 12, W, 12);
+    text(c, "«РУБИН» — STARCEV-FARM 1996", 20, H - 35, F_SM, 'rgb(200,150,60)');
+  }
+
+  if (Math.random() < 0.06) {
+    const y = Math.floor(Math.random() * (H - 4));
+    c.fillStyle = 'rgba(255,255,255,0.16)';
+    c.fillRect(0, y, W, 2);
+  }
+}
+
+function drawMenu(c, sel) {
+  c.fillStyle = 'rgb(8,8,10)';
+  c.fillRect(0, 0, W, H);
+  for (let y = 0; y < H; y += 3) {
+    const cc = 12 + (y % 18);
+    c.fillStyle = `rgb(${cc},${cc},${cc + 5})`;
+    c.fillRect(0, y, W, 3);
+  }
+  c.drawImage(STAR_BW, W - 320, 110, 280, 380);
+  text(c, "СТАРЦЕВСК 1996", W - 220, 70, F_MD, 'rgb(200,200,200)');
+  text(c, "PLAY ►", 20, 30, F_MD, '#fff');
+
+  text(c, "FIVE NIGHTS AT", 40, 100, F_XL, '#fff');
+  text(c, "STARCEV'S", 40, 160, F_HG, 'rgb(255,40,40)');
+  text(c, "ТАЙНЫ СТАРЦЕВСКА", 40, 260, F_LG, 'rgb(200,200,100)');
+
+  const opts = ["НОВАЯ СМЕНА В СТАРЦЕВСКЕ", "ИНСТРУКТАЖ", "ВЫХОД"];
+  for (let i = 0; i < opts.length; i++) {
+    const y = 340 + i * 60;
+    const col = i === sel ? 'rgb(255,255,100)' : 'rgb(180,180,180)';
+    text(c, (i === sel ? "► " : "  ") + opts[i], 60, y, F_MD, col);
+  }
+
+  text(c, "↑↓ — ВЫБОР   ENTER / ТАП — ПОДТВЕРДИТЬ", 20, H - 40, F_SM, 'rgb(140,140,140)');
+  text(c, "На Android управление — экранными кнопками", 20, H - 65, F_SM, 'rgb(100,160,100)');
+}
+
+function drawBriefing(c, game) {
+  c.fillStyle = 'rgb(5,5,5)';
+  c.fillRect(0, 0, W, H);
+  text(c, "PLAY ►", 20, 20, F_MD, '#fff');
+  text(c, "1996 / СП 00:01:12", 20, 50, F_SM, 'rgb(180,180,180)');
+  c.drawImage(STAR_BW, W - 230, 100, 200, 280);
+  c.drawImage(SCANLINES, 0, 0);
+  const chars = Math.floor(game.briefingTime * 55);
+  const shown = game.briefingText.slice(0, chars);
+  let y = 100;
+  for (const line of shown.split('\n')) {
+    text(c, line, 30, y, F_MD, 'rgb(230,230,210)');
+    y += 26;
+  }
+  if (chars >= game.briefingText.length && Math.floor(game.briefingTime * 2) % 2 === 0) {
+    text(c, "_", 30, y, F_MD, '#fff');
+  }
+  if (chars >= game.briefingText.length) {
+    text(c, "ENTER / ТАП — НАЧАТЬ СМЕНУ", W / 2, H - 40, F_MD, 'rgb(255,255,100)', true);
+  }
+}
+
+function drawGameover(c, reason, timer) {
+  if (timer < 2.0) {
+    c.fillStyle = `rgb(${Math.floor(Math.random() * 40)},0,0)`;
+    c.fillRect(0, 0, W, H);
+    const chrFace = GAMEOVER_FACES[reason] || GAMEOVER_FACES['left'];
+    const shakeX = Math.floor(Math.random() * 31 - 15);
+    const shakeY = Math.floor(Math.random() * 31 - 15);
+    c.drawImage(chrFace, -50 + shakeX, -50 + shakeY, W + 100, H + 100);
+    if (Math.random() < 0.4) c.drawImage(SCANLINES, Math.floor(Math.random() * 17 - 8), 0);
+    const msgs = {
+      'left': "Я Ж ГОВОРИЛ, ДВЕРЬ ЗАКРЫВАЙ!",
+      'box': "СЮРПРИЗ, БАЛБЕС!",
+      'dark': "ТЕМНО КАК В ПОГРЕБЕ, Я ЖЕ ПРЕДУПРЕЖДАЛ!",
+      'gribobas': "ГРИБОБАС ЗАБРАЛ ТВОЮ СМЕНУ!",
+      'energy': "СВЕТ КОНЧИЛСЯ — И ТЫ ТОЖЕ!",
+    };
+    text(c, msgs[reason] || "КОНЕЦ СМЕНЫ", W / 2, H / 2, F_XL, '#fff', true);
+    return;
+  }
+
+  c.fillStyle = 'rgb(10,5,15)';
+  c.fillRect(0, 0, W, H);
+  c.strokeStyle = 'rgb(30,20,25)';
+  c.lineWidth = 1;
+  for (let x = 0; x < W; x += 30) { c.beginPath(); c.moveTo(x, 0); c.lineTo(x, H); c.stroke(); }
+  for (let y = 0; y < H; y += 30) { c.beginPath(); c.moveTo(0, y); c.lineTo(W, y); c.stroke(); }
+  const px = (Math.floor(timer * 120) % 700) + 50;
+  const py = 500;
+  c.fillStyle = 'rgb(230,200,100)';
+  c.fillRect(px - 10, py - 10, 20, 20);
+  c.fillStyle = '#000';
+  c.fillRect(px - 6, py - 8, 4, 4);
+  c.fillRect(px + 2, py - 8, 4, 4);
+  const gx = px - 200 + Math.floor(Math.sin(timer * 3) * 30);
+  const gy = py - 20;
+  c.fillStyle = 'rgb(140,15,15)';
+  c.fillRect(gx - 30, gy - 60, 60, 60);
+  c.fillStyle = 'rgb(0,255,0)';
+  c.fillRect(gx - 20, gy - 40, 10, 10);
+  c.fillRect(gx + 10, gy - 40, 10, 10);
+  text(c, "ПОГРЕБ СТАРЦЕВСКА", W / 2, 40, F_LG, 'rgb(255,100,100)', true);
+  text(c, "ВЫХОД →", W - 120, 500, F_MD, 'rgb(100,255,100)');
+  text(c, "ENTER / ТАП — В МЕНЮ", W / 2, H - 40, F_SM, 'rgb(180,180,180)', true);
+}
+
+function drawWin(c, timer) {
+  c.fillStyle = 'rgb(20,30,20)';
+  c.fillRect(0, 0, W, H);
+  for (let y = 0; y < H; y += 4) {
+    const cc = 30 + (y % 20);
+    c.fillStyle = `rgb(${cc},${cc + 10},${cc})`;
+    c.fillRect(0, y, W, 4);
+  }
+  text(c, "06:00", W / 2, 80, F_HG, 'rgb(100,255,100)', true);
+  text(c, "СМЕНА ЗАВЕРШЕНА!", W / 2, 180, F_XL, 'rgb(255,255,100)', true);
+  c.fillStyle = 'rgb(220,210,180)';
+  c.fillRect(W / 2 - 250, 240, 500, 280);
+  c.strokeStyle = 'rgb(120,100,80)';
+  c.lineWidth = 4;
+  c.strokeRect(W / 2 - 250, 240, 500, 280);
+  text(c, "РАСЧЁТНЫЙ ЛИСТ", W / 2 - 220, 260, F_LG, 'rgb(30,30,30)');
+  text(c, "ЗАРПЛАТА СТОРОЖА:", W / 2 - 220, 320, F_MD, 'rgb(30,30,30)');
+  text(c, "45 000 неденоминированных руб.", W / 2 - 220, 350, F_MD, 'rgb(30,30,30)');
+  text(c, "ОДОБРЕНО:", W / 2 - 220, 400, F_MD, 'rgb(30,30,30)');
+  c.strokeStyle = 'rgb(200,40,40)';
+  c.lineWidth = 5;
+  c.beginPath(); c.arc(W / 2 + 130, 470, 70, 0, Math.PI * 2); c.stroke();
+  c.lineWidth = 2;
+  c.beginPath(); c.arc(W / 2 + 130, 470, 62, 0, Math.PI * 2); c.stroke();
+  text(c, "ОДОБРЕНО", W / 2 + 130, 440, F_SM, 'rgb(200,40,40)', true);
+  text(c, "А. СТАРЦЕВ", W / 2 + 130, 460, F_SM, 'rgb(200,40,40)', true);
+  text(c, "ГРОЗА ГРИБОВ", W / 2 + 130, 480, F_SM, 'rgb(200,40,40)', true);
+  text(c, "ENTER / ТАП — В МЕНЮ", W / 2, H - 40, F_MD, 'rgb(150,200,150)', true);
+}
+
+function drawInstructions(c) {
+  c.fillStyle = 'rgb(8,8,10)';
+  c.fillRect(0, 0, W, H);
+  c.drawImage(SCANLINES, 0, 0);
+  text(c, "ИНСТРУКТАЖ СТОРОЖА ДК", W / 2, 20, F_LG, 'rgb(255,255,100)', true);
+  const lines = [
+    "ЭКРАННЫЕ КНОПКИ (Android / мышь):",
+    "  A — подпереть дверь шваброй",
+    "  W — захлопнуть коробку с пельменями",
+    "  S — включить/выключить свет",
+    "  F — пшикнуть медным купоросом (перезарядка 12с)",
+    "  TV — открыть/закрыть телик «РУБИН» (StarcevFarm)",
+    "",
+    "В StarcevFarm (на телевизоре):",
+    "  ◄ ▲ ▼ ► — движение",
+    "  E — кварцевание (убирает споры плесени)",
+    "  ВЫЙТИ — закрыть телик",
+    "  Собери 4 предмета → призыв Грозы Грибов",
+    "",
+    "Смена: 00:00 – 06:00 (30с = 1 час, всего 3 минуты)",
+    "Энергия: 100% → 0 (пассивный расход + свет)",
+    "Плесень растёт каждые 3с в одной из 4 зон",
+    "При 100% плесени — Грибобас за окном (4с на [F])",
+    "",
+    "На десктопе работает и клавиатура.",
+  ];
+  let y = 60;
+  for (const ln of lines) {
+    const f = ln.startsWith("  ") ? F_SM : F_MD;
+    text(c, ln, 30, y, f, 'rgb(220,220,220)');
+    y += ln.startsWith("  ") ? 24 : 30;
+  }
+  text(c, "ENTER / ТАП — НАЗАД", W / 2, H - 30, F_MD, 'rgb(150,150,150)', true);
+}
+
+// ============================================================
+// СОСТОЯНИЕ И ВВОД
+// ============================================================
+const state = {
+  screen: 'MENU',
+  menuSel: 0,
+  game: new Game(),
+  deathReason: '',
+  deathTimer: 0.0,
+  winTimer: 0.0,
+  paused: false,
+};
+
+const keys = {};
+
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Enter') keys.Enter = true;
+  handleKeyDown(e.code);
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Enter'].includes(e.code)) {
+    e.preventDefault();
+  }
+});
+window.addEventListener('keyup', e => {
+  keys[e.code] = false;
+  if (e.code === 'Enter') keys.Enter = false;
+});
+
+document.addEventListener('visibilitychange', () => {
+  state.paused = document.hidden;
+  if (!state.paused) lastTime = performance.now();
+});
+
+const pointer = { down: false, x: -1, y: -1 };
+
+function canvasPos(e) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (e.clientX - rect.left) * (canvas.width / rect.width),
+    y: (e.clientY - rect.top) * (canvas.height / rect.height),
+  };
+}
+
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const p = canvasPos(e);
+  pointer.down = true;
+  pointer.x = p.x; pointer.y = p.y;
+  handleClick(p);
+  try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+});
+canvas.addEventListener('pointerup', () => { pointer.down = false; });
+canvas.addEventListener('pointercancel', () => { pointer.down = false; });
+canvas.addEventListener('pointermove', e => {
+  const p = canvasPos(e);
+  pointer.x = p.x; pointer.y = p.y;
+});
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+let running = true;
+
+function handleClick(pos) {
+  const g = state.game;
+  if (state.screen === 'MENU') {
+    for (let i = 0; i < MENU_RECTS.length; i++) {
+      if (MENU_RECTS[i].collide(pos.x, pos.y)) {
+        state.menuSel = i;
+        if (i === 0) {
+          g.reset();
+          state.screen = 'BRIEFING';
+          setReeseVolume(0.4);
+          playSound('beep');
+        } else if (i === 1) {
+          state.screen = 'INSTRUCTIONS';
+        } else if (i === 2) {
+          running = false;
+        }
+        break;
+      }
+    }
+  } else if (state.screen === 'INSTRUCTIONS') {
+    state.screen = 'MENU';
+  } else if (state.screen === 'BRIEFING') {
+    if (g.briefingTime > 2.0) {
+      g.reset();
+      state.screen = 'GAME';
+      setReeseVolume(0.3);
+    }
+  } else if (state.screen === 'GAME') {
+    const buttons = g.farmOpen ? FARM_BUTTONS : MAIN_BUTTONS;
+    for (const btn of buttons) {
+      if (btn.rect.collide(pos.x, pos.y)) {
+        if (btn.oneshot) g.handleKey(btn.key);
+        break;
+      }
+    }
+  } else if (state.screen === 'GAMEOVER') {
+    if (state.deathTimer > 2.5) {
+      state.screen = 'MENU';
+      stopChip();
+      setReeseVolume(0.25);
+    }
+  } else if (state.screen === 'WIN') {
+    state.screen = 'MENU';
+    setReeseVolume(0.25);
+  }
+}
+
+function handleKeyDown(code) {
+  const g = state.game;
+  if (state.screen === 'MENU') {
+    if (code === 'ArrowUp') state.menuSel = (state.menuSel + 2) % 3;
+    else if (code === 'ArrowDown') state.menuSel = (state.menuSel + 1) % 3;
+    else if (code === 'Enter') {
+      if (state.menuSel === 0) {
+        g.reset();
+        state.screen = 'BRIEFING';
+        setReeseVolume(0.4);
+        playSound('beep');
+      } else if (state.menuSel === 1) {
+        state.screen = 'INSTRUCTIONS';
+      } else if (state.menuSel === 2) {
+        running = false;
+      }
+    }
+  } else if (state.screen === 'INSTRUCTIONS') {
+    if (code === 'Enter') state.screen = 'MENU';
+  } else if (state.screen === 'BRIEFING') {
+    if (code === 'Enter' && g.briefingTime > 2.0) {
+      g.reset();
+      state.screen = 'GAME';
+      setReeseVolume(0.3);
+    }
+  } else if (state.screen === 'GAME') {
+    g.handleKey(code);
+  } else if (state.screen === 'GAMEOVER') {
+    if (state.deathTimer > 2.5 && code === 'Enter') {
+      state.screen = 'MENU';
+      stopChip();
+      setReeseVolume(0.25);
+    }
+  } else if (state.screen === 'WIN') {
+    if (code === 'Enter') {
+      state.screen = 'MENU';
+      setReeseVolume(0.25);
+    }
+  }
+}
+
+// ============================================================
+// ГЛАВНЫЙ ЦИКЛ
+// ============================================================
+let lastTime = performance.now();
+
+function getVirtualKeys() {
+  const vk = {};
+  for (const k in keys) vk[k] = keys[k];
+  if (state.screen === 'GAME' && pointer.down && state.game.farmOpen) {
+    for (const btn of FARM_BUTTONS) {
+      if (!btn.oneshot && btn.rect.collide(pointer.x, pointer.y)) {
+        vk[btn.key] = true;
+      }
+    }
+  }
+  return vk;
+}
+
+function loop(now) {
+  if (!running) return;
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+
+  if (state.paused) {
+    requestAnimationFrame(loop);
+    return;
+  }
+
+  try {
+    if (state.screen === 'BRIEFING') {
+      state.game.briefingTime += dt;
+    } else if (state.screen === 'GAME') {
+      const vk = getVirtualKeys();
+      const res = state.game.update(dt, vk);
+      if (res === 'win') {
+        state.screen = 'WIN';
+        state.winTimer = 0.0;
+        stopChip();
+        setReeseVolume(0.5);
+        playSound('beep');
+      } else if (res !== null) {
+        state.deathReason = res;
+        state.deathTimer = 0.0;
+        state.screen = 'GAMEOVER';
+        stopChip();
+        setReeseVolume(1.0);
+        playSound('scream');
+      }
+    } else if (state.screen === 'GAMEOVER') {
+      state.deathTimer += dt;
+    } else if (state.screen === 'WIN') {
+      state.winTimer += dt;
+    }
+
+    if (state.screen === 'MENU') drawMenu(ctx, state.menuSel);
+    else if (state.screen === 'INSTRUCTIONS') drawInstructions(ctx);
+    else if (state.screen === 'BRIEFING') drawBriefing(ctx, state.game);
+    else if (state.screen === 'GAME') {
+      drawGame(ctx, state.game);
+      drawButtons(ctx, state.game);
+    }
+    else if (state.screen === 'GAMEOVER') drawGameover(ctx, state.deathReason, state.deathTimer);
+    else if (state.screen === 'WIN') drawWin(ctx, state.winTimer);
+  } catch (err) {
+    console.error('RENDER ERROR:', err);
+    // Не даём циклу упасть — рисуем сообщение об ошибке
+    try {
+      ctx.fillStyle = '#200';
+      ctx.fillRect(0, 0, W, 60);
+      ctx.fillStyle = '#fff';
+      ctx.font = F_SM;
+      ctx.textAlign = 'left';
+      ctx.fillText('RENDER ERROR: ' + err.message, 10, 20);
+    } catch (e2) {}
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// ============================================================
+// СТАРТ
+// ============================================================
+async function start() {
+  try {
+    await loadAssets();
+  } catch (err) {
+    console.error('loadAssets FAILED:', err);
+    // Аварийный fallback — генерируем хоть что-то
+    if (!STAR_BASE) STAR_BASE = makeStarcevFallback();
+    if (!GRIBOBAS) GRIBOBAS = makeGribobas();
+    if (!STAR_BW) STAR_BW = makeBW(STAR_BASE);
+    if (!STAR_RED) STAR_RED = tintCanvas(STAR_BASE, 'rgb(255,30,30)');
+    if (!STAR_GREEN) STAR_GREEN = tintCanvas(STAR_BASE, 'rgb(100,255,100)');
+    if (!STAR_YELLOW) STAR_YELLOW = tintCanvas(STAR_BASE, 'rgb(255,200,50)');
+    if (!STAR_BLUE) STAR_BLUE = tintCanvas(STAR_BASE, 'rgb(80,150,255)');
+    if (!SCANLINES) SCANLINES = makeScanlines(W, H, 25);
+    if (Object.keys(GAMEOVER_FACES).length === 0) {
+      const halfW = Math.floor((W + 100) / 2);
+      const halfH = Math.floor((H + 100) / 2);
+      for (const [name, face] of [['left', STAR_RED], ['box', STAR_YELLOW],
+                                   ['dark', STAR_BW], ['gribobas', GRIBOBAS],
+                                   ['energy', GRIBOBAS]]) {
+        GAMEOVER_FACES[name] = chromatic(scaleCanvas(face, halfW, halfH), 4);
+      }
+    }
+  }
+  lastTime = performance.now();
+  requestAnimationFrame(loop);
+}
+
+start();
+</script>
+</body>
+</html>
